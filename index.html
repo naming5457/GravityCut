@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>重力切割 - Gravity Cut</title>
+    <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body, html { width: 100%; height: 100%; overflow: hidden; background: #0a0a0a; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+
+        .game-container {
+            display: flex; flex-direction: column; align-items: center;
+            background: #0a0a0a; min-height: 100vh; overflow: hidden; position: relative;
+            transition: background 0.5s;
+        }
+        .game-container.frozen-time { background: #001a24; }
+        .game-container.boss-active { background: #1a0a24; }
+        .game-container.boss-berserk { background: #240a0a; }
+
+        .shake { animation: shake-anim 0.4s both; }
+        @keyframes shake-anim { 10%, 90% { transform: translate3d(-2px,0,0); } 20%, 80% { transform: translate3d(4px,0,0); } }
+
+        .screen-overlay {
+            position: absolute; inset: 0; z-index: 100; display: flex; flex-direction: column;
+            align-items: center; justify-content: center; background: rgba(0,0,0,0.85); backdrop-filter: blur(10px); color: white;
+            text-align: center; padding: 20px;
+        }
+        .game-title { font-size: 64px; font-weight: 900; letter-spacing: -2px; margin-bottom: 20px; }
+        .game-title span { color: #ff4757; text-shadow: 0 0 20px rgba(255,71,87,0.5); }
+        .game-desc { margin-bottom: 30px; line-height: 2; color: #ccc; }
+
+        .btn-primary { 
+            background: #ff4757; border: none; padding: 16px 60px; border-radius: 40px; 
+            color: white; font-size: 20px; font-weight: bold; cursor: pointer; transition: 0.3s;
+            box-shadow: 0 4px 15px rgba(255,71,87,0.3);
+        }
+        .btn-primary:hover { transform: scale(1.05); filter: brightness(1.2); }
+        .button-group { display: flex; flex-direction: column; gap:15px; margin-top: 20px; }
+
+        .header { width: 100%; padding: 20px; max-width: 800px; z-index: 10; pointer-events: none; }
+        .top-row { display: flex; justify-content: space-between; align-items: flex-start; }
+        .score { font-size: 32px; font-weight: 800; font-family: monospace; color: white; }
+
+        .status-tags { display: flex; flex-direction: column; gap: 5px; margin-top: 10px; align-items: flex-end;}
+        .frozen-indicator { background: #00D2FF; color: black; padding: 4px 12px; border-radius: 4px; font-weight: bold; font-size: 14px; }
+        .bullet-indicator { background: #ffd700; color: black; padding: 4px 12px; border-radius: 4px; font-weight: bold; font-size: 14px; }
+
+        .status-box { text-align: left; }
+        .combo { font-size: 40px; font-weight: 900; color: #ff4757; font-style: italic; text-shadow: 0 0 10px rgba(255,71,87,0.5); }
+        .combo-high { color: #ffd700; font-size: 50px; }
+        .boss-alert { font-size: 20px; font-weight: bold; color: #A55EEA; margin-top: 10px; background: rgba(0,0,0,0.3); padding: 5px 10px; border-radius: 5px; }
+        .berserk-text { color: #ff4757; animation: pulse 0.5s infinite; }
+        @keyframes pulse { 50% { opacity: 0.5; transform: scale(1.05); } }
+
+        .stats { margin: 20px 0; width: 250px; }
+        .stat-item { display: flex; justify-content: space-between; margin: 10px 0; font-size: 20px; border-bottom: 1px solid #333; padding-bottom: 5px; }
+
+        canvas { cursor: crosshair; touch-action: none; width: 100%; display: block; }
+        .heart { font-size: 24px; margin-right: 5px; }
+    </style>
+</head>
+<body>
+    <div id="app">
+        <div class="game-container" :class="{ 
+            'shake': isShaking, 
+            'boss-active': activeBoss, 
+            'boss-berserk': activeBoss && activeBoss.hp < (activeBoss.maxHp * 0.25), 
+            'bullet-time': isBulletTime,
+            'frozen-time': isFrozen 
+        }">
+            <div v-if="gameState === 'home'" class="screen-overlay home-screen">
+                <h1 class="game-title">GRAVITY<span>CUT</span></h1>
+                <div class="game-desc">
+                    <p>❤️ 初始 3 格血量 | 💣 炸弹扣血并清屏</p>
+                    <p>❄️ 冰冻方块：极慢时间 | 🌈 虹色：强力慢动作</p>
+                    <p>👾 击败不同种类的 BOSS 获得海量分数！</p>
+                </div>
+                <button class="btn-primary" @click="startGame">开始游戏</button>
+            </div>
+
+            <template v-if="gameState === 'playing'">
+                <div class="header">
+                    <div class="top-row">
+                        <div class="lives">
+                            <span v-for="i in 3" :key="i" class="heart">{{ i <= playerHP ? '❤️' : '🖤' }}</span>
+                        </div>
+                        <div class="score-container">
+                            <div class="score">SCORE: {{ score }}</div>
+                            <div class="status-tags">
+                                <div class="bullet-indicator" v-if="isBulletTime">⏱️ BULLET TIME</div>
+                                <div class="frozen-indicator" v-if="isFrozen">❄️ FROZEN</div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="status-box">
+                        <div class="combo" v-if="combo > 1" :class="{'combo-high': combo > 10}">Combo x{{ combo }}</div>
+                        <div class="boss-alert" v-if="activeBoss" :class="{ 'berserk-text': activeBoss.hp < (activeBoss.maxHp * 0.25) }">
+                            {{ activeBoss.bossTitle }} 
+                            <span v-if="activeBoss.isInvulnerable"> [🛡️无敌中]</span>
+                            HP: {{ activeBoss.hp }} | 
+                            ⏱️ {{ Math.max(0, (activeBoss.bossTimer / 60)).toFixed(1) }}s
+                        </div>
+                    </div>
+                </div>
+
+                <canvas 
+                    ref="gameCanvas" 
+                    @mousedown="startSlicing" 
+                    @mousemove="doSlicing" 
+                    @mouseup="stopSlicing"
+                    @touchstart.passive="handleTouchStart"
+                    @touchmove.passive="handleTouchMove"
+                    @touchend="stopSlicing"
+                ></canvas>
+            </template>
+
+            <div v-if="gameState === 'gameOver'" class="screen-overlay result-screen">
+                <h2 class="result-title" style="font-size: 48px;">游戏结束</h2>
+                <div class="stats">
+                    <div class="stat-item"><span>最终得分</span><strong>{{ score }}</strong></div>
+                    <div class="stat-item"><span>最高连击</span><strong>{{ maxCombo }}</strong></div>
+                </div>
+                <div class="button-group">
+                    <button class="btn-primary" @click="startGame">再次挑战</button>
+                    <button class="btn-primary" @click="goToHome">返回首页</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const { createApp, ref, onUnmounted, nextTick } = Vue;
+
+        createApp({
+            setup() {
+                const gameState = ref('home');
+                const gameCanvas = ref(null);
+                const score = ref(0);
+                const combo = ref(0);
+                const maxCombo = ref(0);
+                const playerHP = ref(3);
+                const isShaking = ref(false);
+                const activeBoss = ref(null);
+                const isBulletTime = ref(false);
+                const isFrozen = ref(false);
+
+                let ctx, animationId;
+                let jellies = [];
+                let particles = [];
+                let slicePath = []; 
+                let isSlicing = ref(false);
+
+                const COLORS = ['#FF4757', '#2ED573', '#FFA502', '#70A1FF'];
+
+                // 粒子类
+                class Particle {
+                    constructor(x, y, color) {
+                        this.x = x; this.y = y;
+                        this.vx = (Math.random() - 0.5) * 12;
+                        this.vy = (Math.random() - 0.5) * 12;
+                        this.life = 1.0;
+                        this.color = color;
+                    }
+                    update(timeScale) { 
+                        this.x += this.vx * timeScale; 
+                        this.y += this.vy * timeScale; 
+                        this.life -= 0.02 * (timeScale < 0.2 ? 0.5 : 1);
+                    }
+                    draw() {
+                        ctx.globalAlpha = this.life;
+                        ctx.fillStyle = this.color;
+                        ctx.beginPath(); ctx.arc(this.x, this.y, 3, 0, Math.PI * 2); ctx.fill();
+                        ctx.globalAlpha = 1;
+                    }
+                }
+
+                // 物体类
+                class Jelly {
+                    constructor(canvasWidth, canvasHeight, type = 'normal') {
+                        this.type = type;
+                        this.canvasWidth = canvasWidth;
+                        this.canvasHeight = canvasHeight;
+                        this.angle = 0;
+                        this.rotation = (Math.random() - 0.5) * 0.05;
+                        this.isAttacking = false;
+                        this.blinkTimer = 0;
+                        this.actionTimer = 0;
+                        this.isInvulnerable = false;
+                        
+                        if (type === 'boss') {
+                            const bossTypes = ['classic', 'phantom', 'mother', 'fortress', 'bomber', 'void'];
+                            this.subType = bossTypes[Math.floor(Math.random() * bossTypes.length)];
+                            this.setupBoss();
+                        } else {
+                            this.size = type === 'mine' ? 90 : (type === 'gold' ? 60 : (type === 'ice' ? 70 : (type === 'rainbow' ? 55 : 40 + Math.random() * 20)));
+                            this.hp = 1;
+                            this.x = Math.random() * canvasWidth;
+                            this.y = canvasHeight + 50;
+                            this.vx = (Math.random() - 0.5) * 6;
+                            this.vy = -(10 + Math.random() * 7);
+                        }
+                        this.gravity = (type === 'boss') ? 0 : 0.15;
+                        this.maxHp = this.hp;
+                        this.color = this.assignColor();
+                    }
+
+                    setupBoss() {
+                        this.y = -200;
+                        this.x = this.canvasWidth / 2;
+                        this.vx = 0;
+                        this.vy = 5;
+                        this.bossTimer = 1200;
+
+                        if (this.subType === 'phantom') {
+                            this.bossTitle = "👻 幻影刺客"; this.hp = 60; this.size = 120; this.color = '#00f2fe'; this.baseSpeed = 10;
+                        } else if (this.subType === 'mother') {
+                            this.bossTitle = "👾 贪婪母体"; this.hp = 100; this.size = 180; this.color = '#f9d423'; this.baseSpeed = 4;
+                        } else if (this.subType === 'fortress') {
+                            this.bossTitle = "🛡️ 钢铁堡垒"; this.hp = 150; this.size = 220; this.color = '#ced4da'; this.baseSpeed = 2;
+                        } else if (this.subType === 'bomber') {
+                            this.bossTitle = "💣 炸弹狂魔"; this.hp = 90; this.size = 160; this.color = '#eb4d4b'; this.baseSpeed = 5;
+                        } else if (this.subType === 'void') {
+                            this.bossTitle = "🌀 虚空霸主"; this.hp = 110; this.size = 170; this.color = '#686de0'; this.baseSpeed = 6;
+                        } else {
+                            this.bossTitle = "👹 巨型方块"; this.hp = 80; this.size = 150; this.color = '#A55EEA'; this.baseSpeed = 7;
+                        }
+                        this.maxHp = this.hp;
+                        this.setNewTarget();
+                    }
+
+                    setNewTarget() {
+                        this.targetX = (0.2 + Math.random() * 0.6) * this.canvasWidth;
+                        this.targetY = (0.2 + Math.random() * 0.5) * this.canvasHeight;
+                    }
+
+                    assignColor() {
+                        if (this.type === 'mine') return '#FF4757';
+                        if (this.type === 'gold') return '#FFD700';
+                        if (this.type === 'ice') return '#00D2FF';
+                        return COLORS[Math.floor(Math.random() * COLORS.length)];
+                    }
+
+                    update(ts) {
+                        if (this.type === 'boss') {
+                            if (this.subType === 'phantom') {
+                                this.blinkTimer += ts;
+                                if (this.blinkTimer > 100) {
+                                    this.x = Math.random() * this.canvasWidth;
+                                    this.y = Math.random() * (this.canvasHeight * 0.6);
+                                    this.blinkTimer = 0;
+                                    triggerExplosion(this.x, this.y, '#fff', true);
+                                }
+                            }
+                            if (this.subType === 'bomber') {
+                                this.actionTimer += ts;
+                                if (this.actionTimer > 180) {
+                                    const bombCount = Math.floor(Math.random() * 3) + 1;
+                                    for(let i=0; i<bombCount; i++) {
+                                        const bomb = new Jelly(this.canvasWidth, this.canvasHeight, 'mine');
+                                        bomb.x = this.x; bomb.y = this.y;
+                                        bomb.vx = (Math.random() - 0.5) * 10; bomb.vy = (Math.random() - 0.5) * 10;
+                                        jellies.push(bomb);
+                                    }
+                                    this.actionTimer = 0;
+                                }
+                            }
+                            if (this.subType === 'void') {
+                                this.actionTimer += ts;
+                                const cycle = this.actionTimer % 300;
+                                this.isInvulnerable = cycle > 240; 
+                            }
+
+                            const isBerserk = this.hp < (this.maxHp * 0.25);
+                            const speedMult = isBerserk ? 1.5 : 1;
+
+                            if (this.bossTimer > 0) {
+                                const dx = this.targetX - this.x;
+                                const dy = this.targetY - this.y;
+                                const dist = Math.sqrt(dx * dx + dy * dy);
+                                if (dist < 50) this.setNewTarget();
+                                this.vx += (dx / dist) * 0.4 * speedMult * ts;
+                                this.vy += (dy / dist) * 0.4 * speedMult * ts;
+                                const speed = Math.sqrt(this.vx * this.vx + this.vy * this.vy);
+                                if (speed > this.baseSpeed * speedMult) { this.vx *= 0.95; this.vy *= 0.95; }
+                                this.bossTimer -= 1 * ts;
+                            } else {
+                                if (!this.isAttacking) {
+                                    this.isAttacking = true;
+                                    playerHP.value -= 2;
+                                    clearScreenAction();
+                                    if (playerHP.value <= 0) gameState.value = 'gameOver';
+                                }
+                                this.vy += 1 * ts;
+                            }
+                        } else {
+                            this.vy += this.gravity * ts;
+                        }
+                        this.x += this.vx * ts; 
+                        this.y += this.vy * ts;
+                        this.angle += this.rotation * ts;
+                    }
+
+                    draw() {
+                        ctx.save();
+                        ctx.translate(this.x, this.y);
+                        ctx.rotate(this.angle);
+                        ctx.shadowBlur = (this.type === 'boss') ? 50 : 20;
+                        
+                        if (this.type === 'rainbow') {
+                            const grad = ctx.createLinearGradient(-this.size/2, -this.size/2, this.size/2, this.size/2);
+                            grad.addColorStop(0, '#FF0000'); grad.addColorStop(0.5, '#00FF00'); grad.addColorStop(1, '#0000FF');
+                            ctx.fillStyle = grad; ctx.shadowColor = '#fff';
+                        } else {
+                            ctx.fillStyle = this.color; ctx.shadowColor = this.color;
+                        }
+
+                        if (this.isInvulnerable) {
+                            ctx.globalAlpha = 0.3; ctx.strokeStyle = '#fff'; ctx.lineWidth = 10;
+                            ctx.strokeRect(-this.size/2 - 5, -this.size/2 - 5, this.size + 10, this.size + 10);
+                        }
+
+                        if (this.type === 'mine') {
+                            ctx.beginPath(); ctx.arc(0, 0, this.size/2, 0, Math.PI * 2); ctx.fill();
+                            ctx.rotate(-this.angle); ctx.font = '40px Arial'; ctx.fillText('💣', -20, 15);
+                        } else if (this.type === 'gold') {
+                            ctx.beginPath(); ctx.arc(0, 0, this.size/2, 0, Math.PI * 2); ctx.fill();
+                            ctx.rotate(-this.angle); ctx.font = '35px Arial'; ctx.fillText('⭐', -18, 12);
+                        } else if (this.type === 'ice') {
+                            ctx.beginPath(); this.roundRect(-this.size/2, -this.size/2, this.size, this.size, 8); ctx.fill();
+                            ctx.rotate(-this.angle); ctx.font = '35px Arial'; ctx.fillText('❄️', -18, 12);
+                        } else if (this.type === 'rainbow') {
+                            ctx.beginPath(); ctx.arc(0, 0, this.size/2, 0, Math.PI * 2); ctx.fill();
+                            ctx.rotate(-this.angle); ctx.font = '35px Arial'; ctx.fillText('🌈', -18, 12);
+                        } else if (this.type === 'boss') {
+                            ctx.beginPath(); 
+                            if(this.subType === 'phantom') {
+                                ctx.globalAlpha = 0.7; ctx.moveTo(0, -this.size/2); ctx.lineTo(this.size/2, 0); ctx.lineTo(0, this.size/2); ctx.lineTo(-this.size/2, 0); ctx.closePath();
+                            } else if(this.subType === 'fortress') {
+                                this.roundRect(-this.size/2, -this.size/2, this.size, this.size, 5);
+                            } else if(this.subType === 'bomber') {
+                                this.roundRect(-this.size/2, -this.size/2, this.size, this.size, 10);
+                            } else {
+                                this.roundRect(-this.size/2, -this.size/2, this.size, this.size, 30);
+                            }
+                            ctx.fill(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 4; ctx.stroke();
+                            ctx.rotate(-this.angle);
+                            if(this.subType === 'bomber') { ctx.font = '40px Arial'; ctx.fillText('🔥', -20, 15); }
+                            if(this.subType === 'void') { ctx.font = '40px Arial'; ctx.fillText('🌀', -20, 15); }
+
+                            const barW = this.size;
+                            ctx.globalAlpha = 1; ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(-barW/2, -this.size/2 - 30, barW, 10);
+                            ctx.fillStyle = this.hp < (this.maxHp * 0.25) ? '#ff4757' : (this.isInvulnerable ? '#fff' : '#2ecc71');
+                            ctx.fillRect(-barW/2, -this.size/2 - 30, (this.hp / this.maxHp) * barW, 10);
+                        } else {
+                            ctx.beginPath(); this.roundRect(-this.size/2, -this.size/2, this.size, this.size, 12); ctx.fill();
+                        }
+                        ctx.restore();
+                    }
+
+                    // 兼容旧浏览器的 roundRect 模拟
+                    roundRect(x, y, w, h, r) {
+                        if (r > w / 2) r = w / 2;
+                        if (r > h / 2) r = h / 2;
+                        ctx.moveTo(x + r, y);
+                        ctx.arcTo(x + w, y, x + w, y + h, r);
+                        ctx.arcTo(x + w, y + h, x, y + h, r);
+                        ctx.arcTo(x, y + h, x, y, r);
+                        ctx.arcTo(x, y, x + w, y, r);
+                        ctx.closePath();
+                    }
+                }
+
+                const clearScreenAction = () => {
+                    jellies = jellies.filter(j => j.type === 'boss');
+                    triggerShake();
+                };
+
+                const triggerExplosion = (x, y, color, isBossPart = false) => {
+                    const count = isBossPart ? 3 : 20;
+                    for(let i=0; i<count; i++) particles.push(new Particle(x, y, color));
+                };
+
+                const sliceJelly = (mouseX, mouseY) => {
+                    if (!isSlicing.value) return;
+                    slicePath.push({x: mouseX, y: mouseY, life: 10});
+
+                    for (let i = jellies.length - 1; i >= 0; i--) {
+                        const j = jellies[i];
+                        const dx = mouseX - j.x; const dy = mouseY - j.y;
+                        if (Math.sqrt(dx * dx + dy * dy) < j.size / 1.1) {
+                            if (j.type === 'mine') {
+                                playerHP.value--; triggerExplosion(j.x, j.y, '#FF4757');
+                                clearScreenAction(); jellies.splice(i, 1);
+                                if (playerHP.value <= 0) gameState.value = 'gameOver';
+                                return;
+                            }
+                            if (j.type === 'gold') {
+                                playerHP.value = Math.min(3, playerHP.value + 1);
+                                triggerExplosion(j.x, j.y, '#FFD700'); score.value += 500;
+                                jellies.splice(i, 1); return;
+                            }
+                            if (j.type === 'ice') {
+                                isFrozen.value = true; setTimeout(() => isFrozen.value = false, 3000);
+                                triggerExplosion(j.x, j.y, '#00D2FF'); jellies.splice(i, 1); return;
+                            }
+                            if (j.type === 'rainbow') {
+                                isBulletTime.value = true; setTimeout(() => isBulletTime.value = false, 5000);
+                                score.value += 1000; triggerExplosion(j.x, j.y, '#fff');
+                                jellies.splice(i, 1); return;
+                            }
+                            if (j.type === 'boss') {
+                                if (j.isInvulnerable) { triggerExplosion(mouseX, mouseY, '#ccc', true); return; }
+                                j.hp--; triggerExplosion(mouseX, mouseY, '#fff', true);
+                                if (j.hp <= 0) {
+                                    if(j.subType === 'mother') {
+                                        const gold = new Jelly(gameCanvas.value.width, gameCanvas.value.height, 'gold');
+                                        gold.x = j.x; gold.y = j.y; gold.vx = 0; gold.vy = -5; jellies.push(gold);
+                                    }
+                                    score.value += (j.subType === 'fortress' ? 10000 : 5000);
+                                    activeBoss.value = null; jellies.splice(i, 1); combo.value += 10;
+                                }
+                            } else {
+                                combo.value++;
+                                if (combo.value % 15 === 0) {
+                                    isBulletTime.value = true; setTimeout(() => isBulletTime.value = false, 2000);
+                                }
+                                score.value += 10 * combo.value;
+                                if (combo.value > maxCombo.value) maxCombo.value = combo.value;
+                                jellies.splice(i, 1); triggerExplosion(mouseX, mouseY, j.color);
+                            }
+                            break;
+                        }
+                    }
+                };
+
+                const update = () => {
+                    if (gameState.value !== 'playing') return;
+                    let ts = isFrozen.value ? 0.1 : (isBulletTime.value ? 0.3 : 1);
+                    ctx.clearRect(0, 0, gameCanvas.value.width, gameCanvas.value.height);
+
+                    if (slicePath.length > 1) {
+                        ctx.beginPath(); ctx.strokeStyle = "rgba(255,255,255,0.8)"; ctx.lineWidth = 5;
+                        ctx.moveTo(slicePath[0].x, slicePath[0].y);
+                        for(let i=1; i<slicePath.length; i++) ctx.lineTo(slicePath[i].x, slicePath[i].y);
+                        ctx.stroke();
+                    }
+                    slicePath.forEach((p, i) => { p.life -= 1; if(p.life <= 0) slicePath.splice(i, 1); });
+
+                    for (let i = particles.length - 1; i >= 0; i--) {
+                        particles[i].update(ts); particles[i].draw();
+                        if (particles[i].life <= 0) particles.splice(i, 1);
+                    }
+
+                    if (Math.random() < (activeBoss.value ? 0.03 : 0.08) && jellies.length < 20) {
+                        const rand = Math.random();
+                        if (!activeBoss.value && score.value > 500 && rand > 0.97) {
+                            activeBoss.value = new Jelly(gameCanvas.value.width, gameCanvas.value.height, 'boss');
+                            jellies.push(activeBoss.value);
+                        } else if (rand < 0.005) {
+                            jellies.push(new Jelly(gameCanvas.value.width, gameCanvas.value.height, 'gold'));
+                        } else if (rand < 0.01) {
+                            jellies.push(new Jelly(gameCanvas.value.width, gameCanvas.value.height, 'rainbow'));
+                        } else if (rand < 0.03) {
+                            jellies.push(new Jelly(gameCanvas.value.width, gameCanvas.value.height, 'ice'));
+                        } else {
+                            jellies.push(new Jelly(gameCanvas.value.width, gameCanvas.value.height, rand > 0.88 ? 'mine' : 'normal'));
+                        }
+                    }
+
+                    for (let i = jellies.length - 1; i >= 0; i--) {
+                        jellies[i].update(ts); jellies[i].draw();
+                        if (jellies[i].y > gameCanvas.value.height + 400 || jellies[i].x < -500 || jellies[i].x > gameCanvas.value.width + 500) {
+                            if (jellies[i].type === 'boss') activeBoss.value = null;
+                            if (jellies[i].type === 'normal') combo.value = 0; 
+                            jellies.splice(i, 1);
+                        }
+                    }
+                    animationId = requestAnimationFrame(update);
+                };
+
+                const startGame = async () => {
+                    gameState.value = 'playing';
+                    score.value = 0; combo.value = 0; maxCombo.value = 0;
+                    playerHP.value = 3; activeBoss.value = null; 
+                    jellies = []; particles = [];
+                    await nextTick();
+                    gameCanvas.value.width = window.innerWidth;
+                    gameCanvas.value.height = window.innerHeight * 0.8;
+                    ctx = gameCanvas.value.getContext('2d');
+                    update();
+                };
+
+                const triggerShake = () => { isShaking.value = true; setTimeout(() => isShaking.value = false, 500); };
+                const goToHome = () => gameState.value = 'home';
+                const startSlicing = (e) => { isSlicing.value = true; slicePath = []; doSlicing(e); };
+                const stopSlicing = () => { isSlicing.value = false; slicePath = []; };
+                const doSlicing = (e) => {
+                    if (!isSlicing.value || !gameCanvas.value) return;
+                    const rect = gameCanvas.value.getBoundingClientRect();
+                    const x = (e.clientX || (e.touches && e.touches[0].clientX)) - rect.left;
+                    const y = (e.clientY || (e.touches && e.touches[0].clientY)) - rect.top;
+                    sliceJelly(x, y);
+                };
+                const handleTouchStart = (e) => { isSlicing.value = true; handleTouchMove(e); };
+                const handleTouchMove = (e) => {
+                    if (!gameCanvas.value) return;
+                    const rect = gameCanvas.value.getBoundingClientRect();
+                    sliceJelly(e.touches[0].clientX - rect.left, e.touches[0].clientY - rect.top);
+                };
+
+                onUnmounted(() => cancelAnimationFrame(animationId));
+
+                return {
+                    gameState, gameCanvas, score, combo, maxCombo, playerHP, isShaking, activeBoss, isBulletTime, isFrozen,
+                    startGame, goToHome, startSlicing, stopSlicing, doSlicing, handleTouchStart, handleTouchMove
+                };
+            }
+        }).mount('#app');
+    </script>
+</body>
+</html>
